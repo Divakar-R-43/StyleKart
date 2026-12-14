@@ -1,0 +1,39 @@
+{
+  "project_info": {
+    "project_number": "139989935470",
+    "project_id": "stylekart-11042",
+    "storage_bucket": "stylekart-11042.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:139989935470:android:071a0d12c6f266e7324d7f",
+        "android_client_info": {
+          "package_name": "com.example.flutter_application_1"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "139989935470-be4b0s1qd4d0eupgl4gvdc22hurfs7sj.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAlus5tlKXIOpECFHKgCjWUIxYWNd6BBtw"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "139989935470-be4b0s1qd4d0eupgl4gvdc22hurfs7sj.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
