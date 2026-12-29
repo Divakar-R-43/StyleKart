@@ -1,4 +1,3 @@
-
 import 'dart:convert';
 import 'dart:typed_data';
 import 'dart:math' as math;
@@ -7,90 +6,108 @@ import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart' show compute;
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:image/image.dart' as img;
+import 'package:flutter/services.dart';
 
 const int maxCompressedImageBytes = 120 * 1024;
 const int maxImageDimension = 1400;
 
-// AUTOMATIC IMAGE COMPRESSION
 Uint8List compressProductImage(Uint8List originalBytes) {
-  final decoded = img.decodeImage(originalBytes, frame: 0);
+  final decoded = img.decodeImage(originalBytes);
 
   if (decoded == null) {
-    throw const FormatException(
-      'Unsupported image. Choose JPG, PNG or WebP.',
-    );
+    throw const FormatException('Unsupported image format.');
   }
 
-  var workingImage = img.bakeOrientation(decoded);
+  var working = img.bakeOrientation(decoded);
+  final longest = math.max(working.width, working.height);
 
-  final longestSide = math.max(
-    workingImage.width,
-    workingImage.height,
-  );
-
-  if (longestSide > maxImageDimension) {
-    final scale = maxImageDimension / longestSide;
-
-    workingImage = img.copyResize(
-      workingImage,
-      width: (workingImage.width * scale).round(),
-      height: (workingImage.height * scale).round(),
-      interpolation: img.Interpolation.average,
+  if (longest > maxImageDimension) {
+    final scale = maxImageDimension / longest;
+    working = img.copyResize(
+      working,
+      width: (working.width * scale).round(),
+      height: (working.height * scale).round(),
     );
   }
-
-  const qualities = [85, 75, 65, 55, 45, 35];
 
   while (true) {
-    // White background for transparent images.
-    final jpegImage = img.Image(
-      width: workingImage.width,
-      height: workingImage.height,
+    final jpg = img.Image(
+      width: working.width,
+      height: working.height,
       numChannels: 3,
       backgroundColor: img.ColorRgb8(255, 255, 255),
     );
 
-    img.compositeImage(jpegImage, workingImage);
+    img.compositeImage(jpg, working);
 
-    for (final quality in qualities) {
-      final compressed = img.encodeJpg(
-        jpegImage,
-        quality: quality,
-        chroma: img.JpegChroma.yuv420,
-      );
-
-      if (compressed.length <= maxCompressedImageBytes) {
-        return compressed;
+    for (final quality in [85, 75, 65, 55, 45, 35]) {
+      final bytes = img.encodeJpg(jpg, quality: quality);
+      if (bytes.length <= maxCompressedImageBytes) {
+        return Uint8List.fromList(bytes);
       }
     }
 
-    final currentLongestSide = math.max(
-      workingImage.width,
-      workingImage.height,
-    );
-
-    if (currentLongestSide <= 320) {
+    if (math.max(working.width, working.height) <= 320) {
       break;
     }
 
-    workingImage = img.copyResize(
-      workingImage,
-      width: math.max(
-        1,
-        (workingImage.width * 0.75).round(),
-      ).toInt(),
-      height: math.max(
-        1,
-        (workingImage.height * 0.75).round(),
-      ).toInt(),
-      interpolation: img.Interpolation.average,
+    working = img.copyResize(
+      working,
+      width: math.max(1, (working.width * 0.75).round()),
+      height: math.max(1, (working.height * 0.75).round()),
     );
   }
 
-  throw Exception(
-    'Could not compress this image enough. Choose another image.',
-  );
+  throw Exception('Image could not be compressed enough.');
+}
+
+// CSV parser supporting quoted commas and escaped quotes.
+List<List<String>> parseCsv(String input) {
+  final rows = <List<String>>[];
+  var row = <String>[];
+  var field = StringBuffer();
+  var quoted = false;
+
+  for (var i = 0; i < input.length; i++) {
+    final char = input[i];
+
+    if (char == '"') {
+      if (quoted && i + 1 < input.length && input[i + 1] == '"') {
+        field.write('"');
+        i++;
+      } else {
+        quoted = !quoted;
+      }
+    } else if (char == ',' && !quoted) {
+      row.add(field.toString().trim());
+      field = StringBuffer();
+    } else if ((char == '\n' || char == '\r') && !quoted) {
+      if (char == '\r' && i + 1 < input.length && input[i + 1] == '\n') {
+        i++;
+      }
+
+      row.add(field.toString().trim());
+
+      if (row.any((value) => value.isNotEmpty)) {
+        rows.add(row);
+      }
+
+      row = [];
+      field = StringBuffer();
+    } else {
+      field.write(char);
+    }
+  }
+
+  row.add(field.toString().trim());
+
+  if (row.any((value) => value.isNotEmpty)) {
+    rows.add(row);
+  }
+
+  return rows;
 }
 
 class ProductManagementScreen extends StatefulWidget {
@@ -103,7 +120,7 @@ class ProductManagementScreen extends StatefulWidget {
 
 class _ProductManagementScreenState
     extends State<ProductManagementScreen> {
-  final CollectionReference products =
+  final CollectionReference<Map<String, dynamic>> products =
       FirebaseFirestore.instance.collection('store_products');
 
   final ImagePicker picker = ImagePicker();
@@ -115,11 +132,13 @@ class _ProductManagementScreenState
     'Accessories',
   ];
 
-  String formatSize(int bytes) {
-    return '${(bytes / 1024).toStringAsFixed(1)} KB';
-  }
+  bool bulkUploading = false;
+  int uploadProgress = 0;
+  int uploadTotal = 0;
 
-  // DISPLAY PRODUCT IMAGE
+  String formatSize(int bytes) =>
+      '${(bytes / 1024).toStringAsFixed(1)} KB';
+
   Widget productImage(String image, {double size = 55}) {
     if (image.startsWith('data:image')) {
       try {
@@ -136,8 +155,7 @@ class _ProductManagementScreenState
       }
     }
 
-    if (image.startsWith('http://') ||
-        image.startsWith('https://')) {
+    if (image.startsWith('http://') || image.startsWith('https://')) {
       return Image.network(
         image,
         width: size,
@@ -151,366 +169,274 @@ class _ProductManagementScreenState
     return Icon(Icons.shopping_bag, size: size * 0.7);
   }
 
-  // ADD / EDIT PRODUCT
   Future<void> showProductDialog({
     String? id,
     Map<String, dynamic>? data,
   }) async {
-    final nameController = TextEditingController(
-      text: data?['name']?.toString() ?? '',
-    );
+    final nameController =
+        TextEditingController(text: data?['name']?.toString() ?? '');
 
-    final priceController = TextEditingController(
-      text: data?['price']?.toString() ?? '',
-    );
+    final priceController =
+        TextEditingController(text: data?['price']?.toString() ?? '');
 
-    final existingImage =
-        data?['image']?.toString() ?? '';
+    final imageController =
+        TextEditingController(text: data?['image']?.toString() ?? '');
 
-    final imageController = TextEditingController(
-      text: existingImage.startsWith('data:image')
-          ? ''
-          : existingImage,
-    );
+    final descriptionController =
+        TextEditingController(text: data?['description']?.toString() ?? '');
 
-    final descriptionController = TextEditingController(
-      text: data?['description']?.toString() ?? '',
-    );
+    final stockController =
+        TextEditingController(text: data?['stock']?.toString() ?? '10');
 
-    String selectedCategory =
-        data?['category']?.toString() ?? categories.first;
+    String category = data?['category']?.toString() ?? categories.first;
 
-    Uint8List? selectedImageBytes;
-
-    bool uploading = false;
-    bool processingImage = false;
-    bool removeExistingImage = false;
+    Uint8List? selectedBytes;
+    bool saving = false;
+    bool processing = false;
 
     await showDialog<void>(
       context: context,
       builder: (dialogContext) {
         return StatefulBuilder(
           builder: (context, setDialogState) {
-            // SELECT AND COMPRESS IMAGE
             Future<void> chooseImage() async {
-              if (uploading || processingImage) return;
-
-              setDialogState(() {
-                processingImage = true;
-              });
+              setDialogState(() => processing = true);
 
               try {
-                final XFile? pickedFile =
-                    await picker.pickImage(
+                final file = await picker.pickImage(
                   source: ImageSource.gallery,
                 );
 
-                if (!dialogContext.mounted) return;
-
-                if (pickedFile == null) {
-                  setDialogState(() {
-                    processingImage = false;
-                  });
+                if (file == null) {
+                  setDialogState(() => processing = false);
                   return;
                 }
 
-                final originalBytes =
-                    await pickedFile.readAsBytes();
+                final original = await file.readAsBytes();
 
-                final compressedBytes =
-                    await compute<Uint8List, Uint8List>(
+                final compressed = await compute(
                   compressProductImage,
-                  originalBytes,
+                  original,
                 );
 
-                if (!dialogContext.mounted) return;
-
                 setDialogState(() {
-                  selectedImageBytes = compressedBytes;
+                  selectedBytes = compressed;
                   imageController.clear();
-                  removeExistingImage = false;
-                  processingImage = false;
+                  processing = false;
                 });
 
-                ScaffoldMessenger.of(dialogContext)
-                    .showSnackBar(
-                  SnackBar(
-                    content: Text(
-                      'Image compressed: '
-                      '${formatSize(originalBytes.length)} → '
-                      '${formatSize(compressedBytes.length)}',
+                if (dialogContext.mounted) {
+                  ScaffoldMessenger.of(dialogContext).showSnackBar(
+                    SnackBar(
+                      content: Text(
+                        'Image: ${formatSize(original.length)} → '
+                        '${formatSize(compressed.length)}',
+                      ),
                     ),
-                    backgroundColor: Colors.green,
-                  ),
-                );
+                  );
+                }
               } catch (e) {
-                if (!dialogContext.mounted) return;
+                setDialogState(() => processing = false);
 
-                setDialogState(() {
-                  processingImage = false;
-                });
-
-                ScaffoldMessenger.of(dialogContext)
-                    .showSnackBar(
-                  SnackBar(
-                    content: Text('Image processing failed: $e'),
-                  ),
-                );
+                if (dialogContext.mounted) {
+                  ScaffoldMessenger.of(dialogContext).showSnackBar(
+                    SnackBar(content: Text('Image error: $e')),
+                  );
+                }
               }
             }
 
-            // IMAGE PREVIEW
             Widget preview;
 
-            if (selectedImageBytes != null) {
+            if (selectedBytes != null) {
               preview = Image.memory(
-                selectedImageBytes!,
-                width: 120,
-                height: 120,
+                selectedBytes!,
+                width: 110,
+                height: 110,
                 fit: BoxFit.cover,
               );
             } else {
-              final previewValue =
-                  imageController.text.trim().isNotEmpty
-                      ? imageController.text.trim()
-                      : (removeExistingImage ? '' : existingImage);
-
               preview = productImage(
-                previewValue,
-                size: 120,
+                imageController.text.trim(),
+                size: 110,
               );
             }
 
             return AlertDialog(
-              title: Text(
-                id == null ? 'Add Product' : 'Edit Product',
-              ),
-              content: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Container(
-                      width: 130,
-                      height: 130,
-                      alignment: Alignment.center,
-                      decoration: BoxDecoration(
-                        color: Colors.grey.shade200,
-                        borderRadius: BorderRadius.circular(12),
+              title: Text(id == null ? 'Add Product' : 'Edit Product'),
+              content: SizedBox(
+                width: 420,
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        width: 120,
+                        height: 120,
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: Colors.grey.shade100,
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(12),
+                          child: preview,
+                        ),
                       ),
-                      child: ClipRRect(
-                        borderRadius: BorderRadius.circular(12),
-                        child: preview,
+                      const SizedBox(height: 10),
+                      OutlinedButton.icon(
+                        onPressed:
+                            saving || processing ? null : chooseImage,
+                        icon: const Icon(Icons.photo_library),
+                        label: Text(
+                          processing ? 'Processing...' : 'Choose Image',
+                        ),
                       ),
-                    ),
-
-                    const SizedBox(height: 10),
-
-                    OutlinedButton.icon(
-                      onPressed: uploading || processingImage
-                          ? null
-                          : chooseImage,
-                      icon: processingImage
-                          ? const SizedBox(
-                              width: 18,
-                              height: 18,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2,
-                              ),
-                            )
-                          : const Icon(Icons.photo_library),
-                      label: Text(
-                        processingImage
-                            ? 'Compressing image...'
-                            : 'Choose from Gallery',
+                      const SizedBox(height: 12),
+                      TextField(
+                        controller: nameController,
+                        decoration: const InputDecoration(
+                          labelText: 'Product Name *',
+                          border: OutlineInputBorder(),
+                        ),
                       ),
-                    ),
-
-                    const SizedBox(height: 5),
-
-                    const Text(
-                      'Photo will be automatically resized and compressed.',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        color: Colors.green,
-                        fontSize: 11,
+                      const SizedBox(height: 10),
+                      TextField(
+                        controller: priceController,
+                        keyboardType:
+                            const TextInputType.numberWithOptions(
+                          decimal: true,
+                        ),
+                        decoration: const InputDecoration(
+                          labelText: 'Selling Price *',
+                          prefixText: '₹ ',
+                          border: OutlineInputBorder(),
+                        ),
                       ),
-                    ),
-
-                    const SizedBox(height: 12),
-
-                    TextField(
-                      controller: nameController,
-                      decoration: const InputDecoration(
-                        labelText: 'Product Name',
+                      const SizedBox(height: 10),
+                      TextField(
+                        controller: imageController,
+                        onChanged: (_) {
+                          setDialogState(() => selectedBytes = null);
+                        },
+                        decoration: const InputDecoration(
+                          labelText: 'Image URL (optional)',
+                          border: OutlineInputBorder(),
+                        ),
                       ),
-                    ),
-
-                    TextField(
-                      controller: priceController,
-                      keyboardType:
-                          const TextInputType.numberWithOptions(
-                        decimal: true,
+                      const SizedBox(height: 10),
+                      TextField(
+                        controller: descriptionController,
+                        maxLines: 3,
+                        decoration: const InputDecoration(
+                          labelText: 'Description',
+                          border: OutlineInputBorder(),
+                        ),
                       ),
-                      decoration: const InputDecoration(
-                        labelText: 'Price',
-                      ),
-                    ),
-
-                    TextField(
-                      controller: imageController,
-                      onChanged: (_) {
-                        setDialogState(() {
-                          selectedImageBytes = null;
-                          removeExistingImage = false;
-                        });
-                      },
-                      decoration: const InputDecoration(
-                        labelText: 'Image URL (optional)',
-                      ),
-                    ),
-
-                    if (existingImage.isNotEmpty)
-                      TextButton.icon(
-                        onPressed: uploading || processingImage
+                      const SizedBox(height: 10),
+                      DropdownButtonFormField<String>(
+                        initialValue: categories.contains(category)
+                            ? category
+                            : categories.first,
+                        decoration: const InputDecoration(
+                          labelText: 'Category',
+                          border: OutlineInputBorder(),
+                        ),
+                        items: categories.map((value) {
+                          return DropdownMenuItem(
+                            value: value,
+                            child: Text(value),
+                          );
+                        }).toList(),
+                        onChanged: saving
                             ? null
-                            : () {
-                                setDialogState(() {
-                                  selectedImageBytes = null;
-                                  removeExistingImage = true;
-                                  imageController.clear();
-                                });
+                            : (value) {
+                                if (value != null) {
+                                  setDialogState(() => category = value);
+                                }
                               },
-                        icon: const Icon(
-                          Icons.delete_outline,
-                          color: Colors.red,
+                      ),
+                      const SizedBox(height: 10),
+                      TextField(
+                        controller: stockController,
+                        keyboardType: TextInputType.number,
+                        decoration: const InputDecoration(
+                          labelText: 'Stock Quantity',
+                          border: OutlineInputBorder(),
                         ),
-                        label: const Text(
-                          'Remove current image',
-                          style: TextStyle(color: Colors.red),
-                        ),
                       ),
-
-                    TextField(
-                      controller: descriptionController,
-                      maxLines: 3,
-                      decoration: const InputDecoration(
-                        labelText: 'Description',
-                      ),
-                    ),
-
-                    const SizedBox(height: 12),
-
-                    DropdownButtonFormField<String>(
-                      initialValue:
-                          categories.contains(selectedCategory)
-                              ? selectedCategory
-                              : categories.first,
-                      decoration: const InputDecoration(
-                        labelText: 'Category',
-                      ),
-                      items: categories.map((category) {
-                        return DropdownMenuItem<String>(
-                          value: category,
-                          child: Text(category),
-                        );
-                      }).toList(),
-                      onChanged: uploading || processingImage
-                          ? null
-                          : (value) {
-                              if (value != null) {
-                                setDialogState(() {
-                                  selectedCategory = value;
-                                });
-                              }
-                            },
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
-
               actions: [
                 TextButton(
-                  onPressed: uploading || processingImage
+                  onPressed: saving || processing
                       ? null
                       : () => Navigator.pop(dialogContext),
                   child: const Text('Cancel'),
                 ),
-
                 ElevatedButton(
-                  onPressed: uploading || processingImage
+                  onPressed: saving || processing
                       ? null
                       : () async {
-                          final name =
-                              nameController.text.trim();
+                          final name = nameController.text.trim();
 
-                          final price = double.tryParse(
-                            priceController.text.trim(),
-                          );
+                          final price =
+                              double.tryParse(priceController.text.trim());
+
+                          final stock =
+                              int.tryParse(stockController.text.trim()) ?? 0;
 
                           if (name.isEmpty ||
                               price == null ||
                               !price.isFinite ||
-                              price <= 0) {
-                            ScaffoldMessenger.of(dialogContext)
-                                .showSnackBar(
+                              price <= 0 ||
+                              stock < 0) {
+                            ScaffoldMessenger.of(dialogContext).showSnackBar(
                               const SnackBar(
                                 content: Text(
-                                  'Enter valid product name and price',
+                                  'Enter a valid name, price and stock.',
                                 ),
                               ),
                             );
                             return;
                           }
 
-                          setDialogState(() {
-                            uploading = true;
-                          });
+                          setDialogState(() => saving = true);
 
-                          String imageValue;
+                          final imageValue = selectedBytes != null
+                              ? 'data:image/jpeg;base64,'
+                                  '${base64Encode(selectedBytes!)}'
+                              : imageController.text.trim();
 
-                          if (selectedImageBytes != null) {
-                            imageValue =
-                                'data:image/jpeg;base64,'
-                                '${base64Encode(selectedImageBytes!)}';
-                          } else if (
-                              imageController.text.trim().isNotEmpty) {
-                            imageValue =
-                                imageController.text.trim();
-                          } else if (removeExistingImage) {
-                            imageValue = '';
-                          } else {
-                            imageValue = existingImage;
-                          }
-
-                          final productData = {
+                          final productData = <String, dynamic>{
                             'name': name,
                             'price': price,
                             'image': imageValue,
                             'description':
                                 descriptionController.text.trim(),
-                            'category': selectedCategory,
+                            'category': category,
+                            'stock': stock,
+                            'updatedAt': FieldValue.serverTimestamp(),
                           };
 
                           try {
                             if (id == null) {
                               await products.add({
                                 ...productData,
-                                'createdAt':
-                                    FieldValue.serverTimestamp(),
+                                'createdAt': FieldValue.serverTimestamp(),
                               });
                             } else {
-                              await products.doc(id).update(
-                                productData,
-                              );
+                              await products.doc(id).update(productData);
                             }
 
-                            if (!dialogContext.mounted) return;
-
-                            Navigator.pop(dialogContext);
+                            if (dialogContext.mounted) {
+                              Navigator.pop(dialogContext);
+                            }
 
                             if (mounted) {
-                              ScaffoldMessenger.of(context)
-                                  .showSnackBar(
+                              ScaffoldMessenger.of(this.context).showSnackBar(
                                 SnackBar(
                                   content: Text(
                                     id == null
@@ -521,29 +447,22 @@ class _ProductManagementScreenState
                               );
                             }
                           } catch (e) {
-                            if (!dialogContext.mounted) return;
+                            setDialogState(() => saving = false);
 
-                            setDialogState(() {
-                              uploading = false;
-                            });
-
-                            ScaffoldMessenger.of(dialogContext)
-                                .showSnackBar(
-                              SnackBar(
-                                content: Text('Save failed: $e'),
-                              ),
-                            );
+                            if (dialogContext.mounted) {
+                              ScaffoldMessenger.of(dialogContext).showSnackBar(
+                                SnackBar(content: Text('Save failed: $e')),
+                              );
+                            }
                           }
                         },
-                  child: uploading
+                  child: saving
                       ? const SizedBox(
-                          width: 20,
-                          height: 20,
-                          child: CircularProgressIndicator(
-                            strokeWidth: 2,
-                          ),
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
                         )
-                      : Text(id == null ? 'Add' : 'Update'),
+                      : Text(id == null ? 'Add Product' : 'Update Product'),
                 ),
               ],
             );
@@ -556,9 +475,214 @@ class _ProductManagementScreenState
     priceController.dispose();
     imageController.dispose();
     descriptionController.dispose();
+    stockController.dispose();
   }
 
-  // DELETE PRODUCT
+  // CSV columns:
+  // name,price,image,description,category,stock
+  Future<void> downloadCsvTemplate() async {
+    const template =
+        'name,price,image,description,category,stock\n'
+        'Cotton T Shirt,599,https://example.com/shirt.jpg,'
+        'Comfortable cotton shirt,Men,20\n'
+        'Women Handbag,999,https://example.com/bag.jpg,'
+        'Daily use handbag,Accessories,15\n'
+        'Running Shoes,1499,https://example.com/shoes.jpg,'
+        'Lightweight running shoes,Shoes,10\n';
+
+    await Clipboard.setData(
+      const ClipboardData(text: template),
+    );
+
+    if (!mounted) return;
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text(
+          'CSV template copied. Paste into Excel and save as CSV.',
+        ),
+      ),
+    );
+  }
+
+  // Bulk CSV upload
+  Future<void> bulkUploadCsv() async {
+    if (bulkUploading) return;
+
+    try {
+      // FIX 2: Updated FilePicker API.
+      final selectedFiles = await FilePicker.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: ['csv'],
+      );
+
+      if (selectedFiles.isEmpty) return;
+
+      final bytes = await selectedFiles.first.readAsBytes();
+
+      if (bytes.isEmpty) {
+        throw Exception('Could not read CSV file.');
+      }
+
+      final content = utf8.decode(bytes, allowMalformed: true);
+      final rows = parseCsv(content);
+
+      if (rows.length < 2) {
+        throw Exception('CSV has no product rows.');
+      }
+
+      final headers = rows.first
+          .map((value) => value.trim().toLowerCase())
+          .toList();
+
+      final required = [
+        'name',
+        'price',
+        'image',
+        'description',
+        'category',
+      ];
+
+      for (final header in required) {
+        if (!headers.contains(header)) {
+          throw Exception('CSV is missing column: $header');
+        }
+      }
+
+      int column(String name) => headers.indexOf(name);
+
+      final existingSnapshot = await products.get();
+
+      final existingNames = existingSnapshot.docs.map((doc) {
+        final data = doc.data();
+
+        return '${(data['name'] ?? '').toString().trim().toLowerCase()}|'
+            '${(data['category'] ?? '').toString().trim().toLowerCase()}';
+      }).toSet();
+
+      final newProducts = <Map<String, dynamic>>[];
+      final seen = <String>{};
+
+      int invalid = 0;
+      int duplicates = 0;
+
+      for (final row in rows.skip(1)) {
+        String value(String key) {
+          final index = column(key);
+
+          if (index < 0 || index >= row.length) return '';
+
+          return row[index].trim();
+        }
+
+        final name = value('name');
+        final price = double.tryParse(value('price'));
+        final image = value('image');
+        final description = value('description');
+        final category = value('category');
+
+        final stockText = value('stock');
+        final stock = stockText.isEmpty ? 10 : int.tryParse(stockText);
+
+        if (name.isEmpty ||
+            price == null ||
+            !price.isFinite ||
+            price <= 0 ||
+            stock == null ||
+            stock < 0) {
+          invalid++;
+          continue;
+        }
+
+        final key = '${name.toLowerCase()}|${category.toLowerCase()}';
+
+        if (existingNames.contains(key) || !seen.add(key)) {
+          duplicates++;
+          continue;
+        }
+
+        newProducts.add({
+          'name': name,
+          'price': price,
+          'image': image,
+          'description': description,
+          'category':
+              categories.contains(category) ? category : 'Accessories',
+          'stock': stock,
+          'createdAt': FieldValue.serverTimestamp(),
+          'updatedAt': FieldValue.serverTimestamp(),
+        });
+      }
+
+      if (newProducts.isEmpty) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                'No new products. Invalid: $invalid, '
+                'duplicates: $duplicates',
+              ),
+            ),
+          );
+        }
+        return;
+      }
+
+      if (!mounted) return;
+
+      setState(() {
+        bulkUploading = true;
+        uploadProgress = 0;
+        uploadTotal = newProducts.length;
+      });
+
+      // Firestore batch supports up to 500 writes.
+      // Upload 400 products per batch for safety.
+      for (var start = 0; start < newProducts.length; start += 400) {
+        final batch = FirebaseFirestore.instance.batch();
+
+        final end = math.min(start + 400, newProducts.length);
+
+        for (var i = start; i < end; i++) {
+          final ref = products.doc();
+          batch.set(ref, newProducts[i]);
+        }
+
+        await batch.commit();
+
+        if (mounted) {
+          setState(() => uploadProgress = end);
+        }
+      }
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Uploaded ${newProducts.length} products. '
+              'Duplicates: $duplicates, Invalid: $invalid',
+            ),
+            duration: const Duration(seconds: 6),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Bulk upload failed: $e')),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          bulkUploading = false;
+          uploadProgress = 0;
+          uploadTotal = 0;
+        });
+      }
+    }
+  }
+
   Future<void> deleteProduct(String id) async {
     final confirm = await showDialog<bool>(
       context: context,
@@ -587,21 +711,18 @@ class _ProductManagementScreenState
 
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Product deleted'),
-          ),
+          const SnackBar(content: Text('Product deleted')),
         );
       }
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Error: $e')),
+          SnackBar(content: Text('Delete failed: $e')),
         );
       }
     }
   }
 
-  // MAIN SCREEN
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -609,103 +730,172 @@ class _ProductManagementScreenState
         title: const Text('Product Management'),
         backgroundColor: Colors.deepPurple,
         foregroundColor: Colors.white,
+        actions: [
+          IconButton(
+            tooltip: 'CSV template',
+            onPressed: downloadCsvTemplate,
+            icon: const Icon(Icons.description_outlined),
+          ),
+          IconButton(
+            tooltip: 'Bulk CSV Upload',
+            onPressed: bulkUploading ? null : bulkUploadCsv,
+            icon: const Icon(Icons.upload_file),
+          ),
+        ],
       ),
-
       floatingActionButton: FloatingActionButton.extended(
-        onPressed: () => showProductDialog(),
+        onPressed: bulkUploading ? null : () => showProductDialog(),
         icon: const Icon(Icons.add),
         label: const Text('Add Product'),
       ),
-
-      body: StreamBuilder<QuerySnapshot>(
-        stream: products.snapshots(),
-        builder: (context, snapshot) {
-          if (snapshot.hasError) {
-            return Center(
-              child: Text('Error: ${snapshot.error}'),
-            );
-          }
-
-          if (snapshot.connectionState ==
-              ConnectionState.waiting) {
-            return const Center(
-              child: CircularProgressIndicator(),
-            );
-          }
-
-          final docs = snapshot.data?.docs ?? [];
-
-          if (docs.isEmpty) {
-            return const Center(
-              child: Text(
-                'No products available. Add your first product.',
+      body: Column(
+        children: [
+          if (bulkUploading)
+            Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                children: [
+                  LinearProgressIndicator(
+                    value: uploadTotal == 0
+                        ? null
+                        : uploadProgress / uploadTotal,
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    'Uploading $uploadProgress / $uploadTotal products',
+                  ),
+                ],
               ),
-            );
-          }
-
-          return ListView.builder(
-            padding: const EdgeInsets.all(12),
-            itemCount: docs.length,
-            itemBuilder: (context, index) {
-              final doc = docs[index];
-
-              final data =
-                  doc.data() as Map<String, dynamic>;
-
-              final name =
-                  data['name']?.toString() ?? 'No name';
-
-              final price =
-                  data['price']?.toString() ?? '0';
-
-              final image =
-                  data['image']?.toString() ?? '';
-
-              return Card(
-                margin: const EdgeInsets.only(bottom: 12),
-                child: ListTile(
-                  leading: productImage(image),
-
-                  title: Text(
-                    name,
-                    style: const TextStyle(
-                      fontWeight: FontWeight.bold,
+            ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
+            child: Card(
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Row(
+                  children: [
+                    const Icon(
+                      Icons.upload_file,
+                      color: Colors.deepPurple,
                     ),
-                  ),
-
-                  subtitle: Text(
-                    '₹$price\n${data['category'] ?? ''}',
-                  ),
-
-                  isThreeLine: true,
-
-                  trailing: PopupMenuButton<String>(
-                    onSelected: (value) {
-                      if (value == 'edit') {
-                        showProductDialog(
-                          id: doc.id,
-                          data: data,
-                        );
-                      } else if (value == 'delete') {
-                        deleteProduct(doc.id);
-                      }
-                    },
-                    itemBuilder: (context) => const [
-                      PopupMenuItem(
-                        value: 'edit',
-                        child: Text('Edit'),
+                    const SizedBox(width: 10),
+                    const Expanded(
+                      child: Text(
+                        'Upload 100+ products using a CSV file.',
                       ),
-                      PopupMenuItem(
-                        value: 'delete',
-                        child: Text('Delete'),
-                      ),
-                    ],
-                  ),
+                    ),
+                    FilledButton(
+                      onPressed: bulkUploading ? null : bulkUploadCsv,
+                      child: const Text('Bulk Upload'),
+                    ),
+                  ],
                 ),
-              );
-            },
-          );
-        },
+              ),
+            ),
+          ),
+          Expanded(
+            child: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+              stream: products.snapshots(),
+              builder: (context, snapshot) {
+                if (snapshot.hasError) {
+                  return Center(
+                    child: Text('Error: ${snapshot.error}'),
+                  );
+                }
+
+                if (snapshot.connectionState ==
+                    ConnectionState.waiting) {
+                  return const Center(
+                    child: CircularProgressIndicator(),
+                  );
+                }
+
+                final docs = snapshot.data?.docs ?? [];
+
+                if (docs.isEmpty) {
+                  return const Center(
+                    child: Text(
+                      'No products available. Add your first product.',
+                    ),
+                  );
+                }
+
+                return ListView.builder(
+                  padding: const EdgeInsets.fromLTRB(12, 8, 12, 90),
+                  itemCount: docs.length,
+                  itemBuilder: (context, index) {
+                    final doc = docs[index];
+                    final data = doc.data();
+
+                    final name =
+                        data['name']?.toString() ?? 'No name';
+
+                    final price =
+                        data['price']?.toString() ?? '0';
+
+                    final category =
+                        data['category']?.toString() ?? '';
+
+                    final image =
+                        data['image']?.toString() ?? '';
+
+                    final stock =
+                        data['stock']?.toString() ?? '10';
+
+                    return Card(
+                      margin: const EdgeInsets.only(bottom: 10),
+                      child: ListTile(
+                        contentPadding: const EdgeInsets.all(10),
+                        leading: ClipRRect(
+                          borderRadius: BorderRadius.circular(8),
+                          child: Container(
+                            width: 58,
+                            height: 58,
+                            color: Colors.grey.shade100,
+                            alignment: Alignment.center,
+                            child: productImage(image, size: 58),
+                          ),
+                        ),
+                        title: Text(
+                          name,
+                          style: const TextStyle(
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                        subtitle: Text(
+                          '₹$price  •  $category\nStock: $stock',
+                        ),
+                        isThreeLine: true,
+                        trailing: PopupMenuButton<String>(
+                          onSelected: (value) {
+                            if (value == 'edit') {
+                              showProductDialog(
+                                id: doc.id,
+                                data: data,
+                              );
+                            } else if (value == 'delete') {
+                              deleteProduct(doc.id);
+                            }
+                          },
+                          itemBuilder: (context) => const [
+                            PopupMenuItem(
+                              value: 'edit',
+                              child: Text('Edit'),
+                            ),
+                            PopupMenuItem(
+                              value: 'delete',
+                              child: Text('Delete'),
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                );
+              },
+            ),
+          ),
+        ],
       ),
     );
   }
